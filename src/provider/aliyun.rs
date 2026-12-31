@@ -400,27 +400,11 @@ impl AliyunClient {
         action: &str,
         extra: Vec<(&str, String)>,
     ) -> Result<Value, ProviderError> {
-        self.call_parsed(endpoint, version, action, extra, |_, value| Ok(value))
-            .await
-    }
-
-    async fn call_parsed<T>(
-        &self,
-        endpoint: &str,
-        version: &str,
-        action: &str,
-        extra: Vec<(&str, String)>,
-        parse: impl Fn(u16, Value) -> Result<T, ProviderError>,
-    ) -> Result<T, ProviderError> {
         let mut last_error: Option<ProviderError> = None;
 
         for attempt in 0..MAX_ATTEMPTS {
-            match self
-                .call_once(endpoint, version, action, &extra)
-                .await
-                .and_then(|(status, value)| parse(status, value))
-            {
-                Ok(value) => return Ok(value),
+            match self.call_once(endpoint, version, action, &extra).await {
+                Ok((_, value)) => return Ok(value),
                 Err(err) => {
                     let retryable = err.is_retryable();
                     last_error = Some(sanitize_error(
@@ -668,24 +652,80 @@ impl AliyunClient {
 
     /// 查询当月 CDT 公网流量（国内 / 海外分开汇总）。
     ///
-    /// 空明细会重试；重试耗尽后返回错误，**绝不把「尚未返回的计量数据」
+    /// 仅当 `allow_empty_zero == true`（当前账期未记录过正流量且未触发本账期熔断）
+    /// 且连续 3 次均返回显式空数组（如每月 1 日 00:00–01:xx 刚跨月等待首小时出账）
+    /// 时按 0 字节放行；其余空明细或字段异常一律重试并报错，**绝不把上游异常响应
     /// 当作零流量覆盖已有快照**。
-    pub async fn query_cdt_traffic(&self) -> Result<CdtTraffic, ProviderError> {
-        self.call_parsed(
-            &self.endpoints.cdt,
-            "2021-08-13",
-            "ListCdtInternetTraffic",
-            // 该全局接口要求 RegionId，与官方示例一致
-            vec![("RegionId", "cn-hongkong".into())],
-            |status, value| {
-                CdtTraffic::parse(&value, self.config.site).ok_or_else(|| ProviderError::Api {
-                    code: "InvalidTrafficDetails".into(),
-                    message: "ListCdtInternetTraffic 连续 3 次未取得有效流量明细".into(),
-                    http: status,
-                })
-            },
-        )
-        .await
+    pub async fn query_cdt_traffic(
+        &self,
+        allow_empty_zero: bool,
+    ) -> Result<CdtTraffic, ProviderError> {
+        let mut consecutive_empty = 0usize;
+        let mut last_error: Option<ProviderError> = None;
+        // 该全局接口要求 RegionId，与官方示例一致
+        let extra = vec![("RegionId", "cn-hongkong".into())];
+
+        for attempt in 0..MAX_ATTEMPTS {
+            match self
+                .call_once(
+                    &self.endpoints.cdt,
+                    "2021-08-13",
+                    "ListCdtInternetTraffic",
+                    &extra,
+                )
+                .await
+            {
+                Ok((status, value)) => match CdtTraffic::parse_outcome(&value, self.config.site) {
+                    CdtTrafficParse::Valid(traffic) => return Ok(traffic),
+                    CdtTrafficParse::Empty => {
+                        consecutive_empty += 1;
+                        if allow_empty_zero && consecutive_empty >= MAX_ATTEMPTS {
+                            return Ok(CdtTraffic::default());
+                        }
+                        last_error = Some(ProviderError::Api {
+                            code: "InvalidTrafficDetails".into(),
+                            message: "ListCdtInternetTraffic 连续 3 次未取得有效流量明细".into(),
+                            http: status,
+                        });
+                    }
+                    CdtTrafficParse::Invalid => {
+                        consecutive_empty = 0;
+                        last_error = Some(ProviderError::Api {
+                            code: "InvalidTrafficDetails".into(),
+                            message: "ListCdtInternetTraffic 返回异常流量明细".into(),
+                            http: status,
+                        });
+                    }
+                },
+                Err(err) => {
+                    consecutive_empty = 0;
+                    let retryable = err.is_retryable();
+                    last_error = Some(sanitize_error(
+                        err,
+                        &[&self.access_key_id, &self.access_key_secret],
+                    ));
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+            if attempt + 1 < MAX_ATTEMPTS {
+                Delay::from(Duration::from_millis(200 * 3u64.pow(attempt as u32))).await;
+            }
+        }
+
+        let error = last_error.unwrap_or(ProviderError::Network("未知调用失败".into()));
+        log_error!(
+            "{}",
+            serde_json::json!({
+                "event": "provider_call_failed",
+                "provider": "aliyun_cdt",
+                "action": "ListCdtInternetTraffic",
+                "host": Endpoints::host_of(&self.endpoints.cdt),
+                "error": error.short(),
+            })
+        );
+        Err(error)
     }
 
     // -----------------------------------------------------------------------
@@ -764,8 +804,9 @@ impl AliyunClient {
     pub async fn read_usage(
         &self,
         period: &BillingPeriod,
+        allow_empty_zero: bool,
     ) -> Result<Vec<UsageReading>, ProviderError> {
-        let traffic = self.query_cdt_traffic().await?;
+        let traffic = self.query_cdt_traffic(allow_empty_zero).await?;
         self.unit_warning(&traffic);
         Ok(usage_readings(&traffic, period, &self.config.region_id))
     }
@@ -838,44 +879,59 @@ pub struct CdtTraffic {
     pub overseas_bytes: i64,
 }
 
+/// `ListCdtInternetTraffic` 明细解析结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdtTrafficParse {
+    /// 至少包含一条明细，且每条明细的 `Traffic` 均为合法非负整数。
+    Valid(CdtTraffic),
+    /// 上游显式返回空数组（`TrafficDetails: []` / `{"Item": []}` / `Data.TrafficDetails: []`）。
+    Empty,
+    /// 缺少 `TrafficDetails`、结构异常或存在缺失/非法 `Traffic` 字段。
+    Invalid,
+}
+
 impl CdtTraffic {
     pub fn total_bytes(&self) -> i64 {
         self.domestic_bytes.saturating_add(self.overseas_bytes)
     }
 
-    /// 解析 `ListCdtInternetTraffic` 的响应。
+    /// 解析 `ListCdtInternetTraffic` 的响应，区分有效明细、显式空数组与异常响应。
     ///
     /// `TrafficDetails` 既可能是数组，也可能是 `{"Item": [...]}`；
     /// 部分响应把数据包在 `Data` 里。地域字段缺失的条目按站点归入对应池
-    /// （国内站算内地、国际站算海外），这是接口偶发缺字段时的兜底。
-    pub fn parse(value: &Value, site: SiteType) -> Option<Self> {
-        let mut out = CdtTraffic::default();
-        let items = value
+    /// （国内站算内地、国际站算海外），这是接口偶发缺字段时的兜底；
+    /// 每条明细的 `Traffic` 必须为合法非负整数（显式 `0` / `"0"` / `0.0` 合法，
+    /// 缺失、`null`、负数、小数或非数字字符串一律判 `Invalid`）。
+    pub fn parse_outcome(value: &Value, site: SiteType) -> CdtTrafficParse {
+        let Some(details) = value
             .get("TrafficDetails")
-            .and_then(traffic_items)
-            .or_else(|| {
-                value
-                    .get("Data")
-                    .and_then(|data| data.get("TrafficDetails"))
-                    .and_then(traffic_items)
-            })?;
+            .filter(|v| !v.is_null())
+            .or_else(|| value.get("Data").and_then(|data| data.get("TrafficDetails")))
+        else {
+            return CdtTrafficParse::Invalid;
+        };
 
+        let items: &[Value] = match details.get("Item").unwrap_or(details) {
+            Value::Array(items) if items.is_empty() => return CdtTrafficParse::Empty,
+            Value::Array(items) => items,
+            item @ Value::Object(_) if details.get("Item").is_some() => std::slice::from_ref(item),
+            _ => return CdtTrafficParse::Invalid,
+        };
+
+        let mut out = CdtTraffic::default();
         for item in items {
+            if !item.is_object() {
+                return CdtTrafficParse::Invalid;
+            }
+            let Some(traffic) = item.get("Traffic").and_then(parse_traffic_bytes) else {
+                return CdtTrafficParse::Invalid;
+            };
             let region = item
                 .get("BusinessRegionId")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let traffic = item
-                .get("Traffic")
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_f64().map(|f| f as i64))
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                })
-                .unwrap_or(0)
-                .max(0);
 
             let is_domestic = if region.is_empty() {
                 site == SiteType::China
@@ -888,7 +944,15 @@ impl CdtTraffic {
                 out.overseas_bytes = out.overseas_bytes.saturating_add(traffic);
             }
         }
-        Some(out)
+        CdtTrafficParse::Valid(out)
+    }
+
+    #[cfg(test)]
+    pub fn parse(value: &Value, site: SiteType) -> Option<Self> {
+        match Self::parse_outcome(value, site) {
+            CdtTrafficParse::Valid(traffic) => Some(traffic),
+            CdtTrafficParse::Empty | CdtTrafficParse::Invalid => None,
+        }
     }
 }
 
@@ -896,12 +960,25 @@ impl CdtTraffic {
 // 解析辅助
 // ===========================================================================
 
-fn traffic_items(value: &Value) -> Option<&[Value]> {
-    match value.get("Item").unwrap_or(value) {
-        Value::Array(items) if !items.is_empty() => Some(items),
-        item @ Value::Object(_) if value.get("Item").is_some() => Some(std::slice::from_ref(item)),
-        _ => None,
+fn parse_traffic_bytes(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return (n >= 0).then_some(n);
     }
+    if let Some(f) = value.as_f64() {
+        // 仅接受有限、非负、无小数部分且不超出 i64 上界的数值（如 0.0 / 1024.0）
+        return (f.is_finite()
+            && !f.is_sign_negative()
+            && f.fract() == 0.0
+            && f < 9_223_372_036_854_775_808.0)
+            .then_some(f as i64);
+    }
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return trimmed.parse::<i64>().ok();
+        }
+    }
+    None
 }
 
 fn object_list(value: Option<&Value>) -> Vec<&Value> {
@@ -1303,6 +1380,82 @@ mod tests {
     fn cdt_parse_rejects_empty_details() {
         let value = serde_json::json!({ "TrafficDetails": [] });
         assert!(CdtTraffic::parse(&value, SiteType::China).is_none());
+    }
+
+    #[test]
+    fn cdt_parse_distinguishes_explicit_empty_from_invalid() {
+        for empty in [
+            serde_json::json!({ "TrafficDetails": [] }),
+            serde_json::json!({ "TrafficDetails": { "Item": [] } }),
+            serde_json::json!({ "Data": { "TrafficDetails": [] } }),
+            serde_json::json!({ "Data": { "TrafficDetails": { "Item": [] } } }),
+        ] {
+            assert_eq!(
+                CdtTraffic::parse_outcome(&empty, SiteType::China),
+                CdtTrafficParse::Empty,
+                "应识别为显式空数组：{empty}"
+            );
+        }
+
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({ "TrafficDetails": null }),
+            serde_json::json!({ "TrafficDetails": {} }),
+            serde_json::json!({ "TrafficDetails": "bad" }),
+            serde_json::json!({ "TrafficDetails": { "Item": null } }),
+            serde_json::json!({ "TrafficDetails": [123] }),
+        ] {
+            assert_eq!(
+                CdtTraffic::parse_outcome(&invalid, SiteType::China),
+                CdtTrafficParse::Invalid,
+                "应识别为非法结构：{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn cdt_parse_validates_traffic_strictly() {
+        // 显式非负整数（含 0 / "0" / 0.0）合法
+        let valid = serde_json::json!({
+            "TrafficDetails": [
+                { "BusinessRegionId": "cn-hangzhou", "Traffic": 0 },
+                { "BusinessRegionId": "cn-beijing", "Traffic": "0" },
+                { "BusinessRegionId": "cn-hongkong", "Traffic": 0.0 },
+                { "BusinessRegionId": "ap-southeast-1", "Traffic": " 2048 " }
+            ]
+        });
+        assert_eq!(
+            CdtTraffic::parse_outcome(&valid, SiteType::China),
+            CdtTrafficParse::Valid(CdtTraffic {
+                domestic_bytes: 0,
+                overseas_bytes: 2048,
+            })
+        );
+
+        // 缺失、null、负数、小数或非数字字符串一律拒绝（绝不按 0 误清零）
+        for bad_item in [
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong" }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": null }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": -1 }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": "-1" }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": 1.5 }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": "1.5" }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": "abc" }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": "" }),
+            serde_json::json!({ "BusinessRegionId": "cn-hongkong", "Traffic": true }),
+        ] {
+            let payload = serde_json::json!({
+                "TrafficDetails": [
+                    { "BusinessRegionId": "cn-hangzhou", "Traffic": 1024 },
+                    bad_item
+                ]
+            });
+            assert_eq!(
+                CdtTraffic::parse_outcome(&payload, SiteType::China),
+                CdtTrafficParse::Invalid,
+                "异常 Traffic 条目必须拒绝：{payload}"
+            );
+        }
     }
 
     /// 按配置地域只产出所属流量池的读数：内地地域返回 20 GB 池，香港/海外返回 200 GB 池。

@@ -42,6 +42,8 @@ const state: FixtureState = {
   cdtDomesticGb: 0,
   cdtOverseasGb: 0,
   cdtFailed: false,
+  cdtCustomDetails: null,
+  cdtCalls: 0,
   balance: 128.5,
   lightsailInstances: [],
   lightsailTraffic: {},
@@ -112,6 +114,8 @@ function resetState(): void {
   state.dnsDeletes = 0
   state.dnsRecords = []
   state.cdtFailed = false
+  state.cdtCustomDetails = null
+  state.cdtCalls = 0
   state.lightsailFailed = false
   state.lastStopMode = null
   state.balanceCalls = 0
@@ -423,13 +427,14 @@ const mf = testWorker({
     // ---- 阿里云 RPC ----
     const action = url.searchParams.get('Action') ?? ''
     if (url.hostname.startsWith('cdt.')) {
+      state.cdtCalls += 1
       if (state.cdtFailed) {
         return Response.json({ Code: 'ServiceUnavailable', Message: 'fixture', RequestId: 'r' }, { status: 503 })
       }
       assert.equal(action, 'ListCdtInternetTraffic')
       return Response.json({
         RequestId: 'r',
-        TrafficDetails: [
+        TrafficDetails: state.cdtCustomDetails ?? [
           { BusinessRegionId: 'cn-hangzhou', Traffic: Math.round(state.cdtDomesticGb * 1e9) },
           { BusinessRegionId: 'cn-hongkong', Traffic: Math.round(state.cdtOverseasGb * 1e9) },
         ],
@@ -1259,11 +1264,23 @@ test('AWS：首采自动按天回填本月日图、按小时回填近 24 小时�
     .run()
 
   await refreshAccount(accountId)
+  const prevStored = await db
+    .prepare(
+      `SELECT used_bytes FROM usage_history
+       WHERE account_id = ? AND scope = 'instance' AND subject = 'us-east-1:daily-1'
+         AND bucket = 'day' AND recorded_at = ?`,
+    )
+    .bind(accountId, prevMonthEndMs)
+    .first<{ used_bytes: number }>()
+  assert.equal(prevStored?.used_bytes, 123_000_000_000, '刷新本月不得抹掉数据库里已保存的上月历史')
+
   const second = await history(accountId, 'us-east-1:daily-1')
-  assert.ok(
-    second.daily.some((point) => point.recorded_at === prevMonthEndMs && point.used_bytes === 123_000_000_000),
-    '数据库已保存的上月历史应继续保留展示',
-  )
+  if (expectedDays < 31) {
+    assert.ok(
+      second.daily.some((point) => point.recorded_at === prevMonthEndMs && point.used_bytes === 123_000_000_000),
+      '31 天窗口未满时，接口应继续返回数据库已保存的上月历史',
+    )
+  }
   assert.equal(
     second.daily.length,
     Math.min(31, expectedDays + 1),
@@ -3727,6 +3744,261 @@ test('DDNS：保存时即时校验远端 A/AAAA，互换名字（aws1 ↔ aws2�
     state.dnsRecords.some((r) => r.name === 'aws2.example.com' && r.type === 'A' && r.content === '54.10.0.1'),
     `刷新实例时应校验并补建缺失的 A 记录：${JSON.stringify(state.dnsRecords)}`,
   )
+})
+
+test('阿里云：异常 Traffic 字段不误清零且同账期低值采样不解除熔断或误触发保活', async () => {
+  resetState()
+  await clearAccounts()
+  state.cdtOverseasGb = 19.5
+  state.ecsStatus = 'Running'
+  state.ecsSpot = true
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '异常流量与保活隔离',
+    credentials: { access_key_id: 'LTAI-malformed-1', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: true,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: null,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  await setQuotaRule(accountId, {
+    scope: 'account',
+    subject: 'overseas',
+    label: '非中国内地流量池',
+    threshold_gb: 19,
+    over_limit_action: 'stop_and_notify',
+    dns_enabled: false,
+  })
+
+  // 1. 正常超限触发熔断停机
+  await runAccountCronOnce(accountId)
+  assert.equal(state.ecsStatus, 'Stopped', '超限应触发停机')
+  const stopCalls = state.powerCalls
+
+  // 2. 上游返回缺失 / null 的 Traffic 字段：不得当成 0 写库，不得解除熔断，不得触发保活开机
+  state.cdtCustomDetails = [{ BusinessRegionId: 'cn-hongkong', Traffic: null }]
+  await runAccountCronOnce(accountId)
+  const afterMalformed = await db
+    .prepare(
+      "SELECT used_bytes, sample_status, threshold_fired_period FROM usage_current WHERE account_id = ? AND subject = 'overseas'",
+    )
+    .bind(accountId)
+    .first<{ used_bytes: number; sample_status: string; threshold_fired_period: string | null }>()
+  assert.equal(afterMalformed?.used_bytes, 19_500_000_000, '异常 Traffic 字段不得清零用量')
+  assert.equal(afterMalformed?.sample_status, 'stale', '异常 Traffic 应标为 stale')
+  assert.ok(afterMalformed?.threshold_fired_period, '异常 Traffic 不得清除熔断标记')
+  assert.equal(state.powerCalls, stopCalls, '熔断期间不得因异常响应触发保活开机')
+
+  // 3. 即便同账期上游返回合法的低于阈值流量（例如 0），也不得自动解除同账期熔断或误开机
+  state.cdtCustomDetails = [{ BusinessRegionId: 'cn-hongkong', Traffic: 0 }]
+  await runAccountCronOnce(accountId)
+  const afterLow = await db
+    .prepare(
+      "SELECT threshold_fired_period FROM usage_current WHERE account_id = ? AND subject = 'overseas'",
+    )
+    .bind(accountId)
+    .first<{ threshold_fired_period: string | null }>()
+  assert.ok(afterLow?.threshold_fired_period, '同账期单次低值采样不得自动解除熔断')
+  assert.equal(state.powerCalls, stopCalls, '同账期低值采样不得触发保活误开机')
+  assert.equal(state.ecsStatus, 'Stopped')
+
+  // 4. 用户显式关闭阈值（threshold_gb = 0）后才解除熔断，保活恢复拉起
+  await setQuotaRule(accountId, {
+    scope: 'account',
+    subject: 'overseas',
+    label: '非中国内地流量池',
+    threshold_gb: 0,
+    over_limit_action: 'stop_and_notify',
+    dns_enabled: false,
+  })
+  await runAccountCronOnce(accountId)
+  const afterDisabled = await db
+    .prepare(
+      "SELECT threshold_fired_period FROM usage_current WHERE account_id = ? AND subject = 'overseas'",
+    )
+    .bind(accountId)
+    .first<{ threshold_fired_period: string | null }>()
+  assert.equal(afterDisabled?.threshold_fired_period, null, '关闭阈值后应解除熔断')
+  assert.equal(state.ecsStatus, 'Running', '解除熔断后保活应正常拉起实例')
+})
+
+test('阿里云：跨月后连续空数组按 0 切入新账期并自动拉起保活实例，同账期已有正流量后空数组仍标 stale', async () => {
+  resetState()
+  await clearAccounts()
+  state.cdtOverseasGb = 19.5
+  state.ecsStatus = 'Stopped'
+  state.ecsSpot = true
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '跨月空明细恢复',
+    credentials: { access_key_id: 'LTAI-rollover-1', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: true,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: null,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  await setQuotaRule(accountId, {
+    scope: 'account',
+    subject: 'overseas',
+    label: '非中国内地流量池',
+    threshold_gb: 19,
+    over_limit_action: 'stop_and_notify',
+    dns_enabled: false,
+  })
+
+  // 1. 模拟上月（2020-01）已超限熔断停机，现在跨入当前新月，阿里云连续返回 TrafficDetails: []
+  await db
+    .prepare(
+      `UPDATE usage_current
+       SET period = '2020-01', used_bytes = 19500000000, out_bytes = 19500000000,
+           threshold_fired_period = '2020-01', stop_state = 'confirmed', sample_status = 'ok'
+       WHERE account_id = ? AND subject = 'overseas'`,
+    )
+    .bind(accountId)
+    .run()
+  state.cdtCustomDetails = []
+  state.cdtCalls = 0
+  state.ecsStatus = 'Stopped'
+
+  await runAccountCronOnce(accountId)
+  assert.equal(state.cdtCalls, 3, '新账期空数组应连续确认 3 次后才按 0 放行')
+  const rolled = await db
+    .prepare(
+      "SELECT period, used_bytes, sample_status, threshold_fired_period, stop_state FROM usage_current WHERE account_id = ? AND subject = 'overseas'",
+    )
+    .bind(accountId)
+    .first<{
+      period: string
+      used_bytes: number
+      sample_status: string
+      threshold_fired_period: string | null
+      stop_state: string
+    }>()
+  assert.notEqual(rolled?.period, '2020-01', '应已切入当前新账期')
+  assert.equal(rolled?.used_bytes, 0, '跨月空数组确认后应记 0 字节')
+  assert.equal(rolled?.sample_status, 'ok', '跨月空数组确认后不应报 stale')
+  assert.equal(rolled?.threshold_fired_period, null, '跨月后旧账期熔断应重置')
+  assert.equal(rolled?.stop_state, 'idle', '跨月后停机状态应重置')
+  assert.equal(state.ecsStatus, 'Running', '跨月解封后抢占式保活应自动拉起停机实例')
+
+  // 2. 新账期首小时出账产生正流量后，若后续上游抖动返回空数组，仍必须严格拒绝并标 stale
+  state.cdtCustomDetails = null
+  state.cdtOverseasGb = 5
+  await refreshAccount(accountId)
+  state.cdtCustomDetails = []
+  state.cdtCalls = 0
+  await runAccountCronOnce(accountId)
+  assert.equal(state.cdtCalls, 3, '同账期已有正流量时遇到空数组仍应重试 3 次')
+  const afterMidMonthEmpty = await db
+    .prepare(
+      "SELECT used_bytes, sample_status FROM usage_current WHERE account_id = ? AND subject = 'overseas'",
+    )
+    .bind(accountId)
+    .first<{ used_bytes: number; sample_status: string }>()
+  assert.equal(afterMidMonthEmpty?.used_bytes, 5_000_000_000, '同账期已有正流量时绝不能被空数组清零')
+  assert.equal(afterMidMonthEmpty?.sample_status, 'stale', '同账期异常空数组应标记 stale')
+})
+
+test('阿里云：流量采集临时失败时不阻断定时关机，且不会误放行定时开机', async () => {
+  resetState()
+  await clearAccounts()
+  state.cdtOverseasGb = 1
+  state.ecsStatus = 'Running'
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '定时关机抗抖动',
+    credentials: { access_key_id: 'LTAI-sched-stop', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 取 1 分钟前的北京时间 HH:MM，确保落在 10 分钟定时补偿窗口内
+  const now = new Date()
+  const localMinutes = now.getUTCHours() * 60 + now.getUTCMinutes() + 8 * 60
+  const target = ((localMinutes - 1) % 1440 + 1440) % 1440
+  const hhmm = `${String(Math.floor(target / 60)).padStart(2, '0')}:${String(target % 60).padStart(2, '0')}`
+
+  // 1. 设好定时关机后模拟 CDT 流量接口 503 抖动：队列仍需重试采集，但定时关机必须照常执行且重试不重复停机
+  await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: false,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: null,
+      stop_time: hhmm,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  state.cdtFailed = true
+  const msg1 = { Cron: { account_id: accountId, scheduled_at: Date.now() } }
+  const first = await deliver(msg1)
+  assert.equal(first.retryMessages.length, 1, '流量采集临时失败仍应要求队列重试')
+  assert.equal(state.ecsStatus, 'Stopped', 'CDT 流量接口抖动不得阻断已到点的定时关机')
+  assert.equal(state.powerCalls, 1)
+
+  // 队列重试再次投递时，因已记录 last_schedule_at 且实例已停，不得重复下发 StopInstance
+  const retry = await deliver(msg1)
+  assert.equal(retry.retryMessages.length, 1)
+  assert.equal(state.powerCalls, 1, '队列重试不得重复下发定时关机')
+
+  // 2. 改为定时开机且 CDT 仍 503：采集失败期间不得在用量未知时提前放行定时开机
+  await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: false,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: hhmm,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  await db
+    .prepare('UPDATE instances SET last_schedule_at = NULL WHERE account_id = ?')
+    .bind(accountId)
+    .run()
+  const startBlocked = await deliver({
+    Cron: { account_id: accountId, scheduled_at: Date.now() + 10 },
+  })
+  assert.equal(startBlocked.retryMessages.length, 1)
+  assert.equal(state.ecsStatus, 'Stopped', '流量采集失败期间不得误放行定时开机')
+  assert.equal(state.powerCalls, 1)
+
+  // 3. 流量采集恢复后，定时开机正常执行
+  state.cdtFailed = false
+  const recovered = await deliver({
+    Cron: { account_id: accountId, scheduled_at: Date.now() + 20 },
+  })
+  assert.equal(recovered.retryMessages.length, 0)
+  assert.equal(state.ecsStatus, 'Running', '流量采集恢复后应正常执行定时开机')
+  assert.equal(state.powerCalls, 2)
 })
 
 // ===========================================================================

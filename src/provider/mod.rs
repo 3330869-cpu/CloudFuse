@@ -655,10 +655,11 @@ impl ProviderClient {
         instances: &[InstanceDescriptor],
         discovery_error: Option<&ProviderError>,
         needs_hourly: &std::collections::HashSet<String>,
+        allow_empty_zero: bool,
     ) -> Result<Vec<UsageReading>, ProviderError> {
         match self {
             // 阿里云是账号级配额，用量与实例列表无关
-            ProviderClient::Aliyun(c) => c.read_usage(period).await,
+            ProviderClient::Aliyun(c) => c.read_usage(period, allow_empty_zero).await,
             ProviderClient::Lightsail(c) => {
                 c.read_usage(period, instances, discovery_error, needs_hourly)
                     .await

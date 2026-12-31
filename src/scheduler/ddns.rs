@@ -151,13 +151,9 @@ pub fn dns_wants_published(
         return false;
     }
 
-    // 超限停机熔断期内一律摘除 DNS（即使停机接口短暂失败也不让流量继续进来）。
+    // 超限停机熔断期内一律摘除 DNS（即使停机接口短暂失败或同账期出现异常低值采样也不放回流量）。
     let over_limit_stopped = rule.action() == OverLimitAction::StopAndNotify
-        && usage.is_some_and(|usage| {
-            usage.threshold_fired_this_period()
-                && rule.threshold_bytes > 0
-                && usage.used_bytes >= rule.threshold_bytes
-        });
+        && usage.is_some_and(|usage| usage.threshold_fired_this_period() && rule.threshold_bytes > 0);
     if over_limit_stopped {
         return false;
     }

@@ -72,8 +72,7 @@ pub(super) async fn evaluate_thresholds(
             continue;
         };
         // 阈值 <= 0 表示关闭阈值控制；若先前已熔断，应解除熔断。
-        if rule.threshold_bytes <= 0 || reading.used_bytes < rule.threshold_bytes {
-            // 回落到阈值以下（或用户关闭/调高了阈值）：清除状态与去重键，允许再次触发
+        if rule.threshold_bytes <= 0 {
             if row.threshold_fired_this_period() {
                 let _ = db
                     .clear_threshold(account.id, reading.scope, &reading.subject, now_ms())
@@ -85,11 +84,16 @@ pub(super) async fn evaluate_thresholds(
                         &reading.subject,
                         "threshold_cleared",
                         &reading.period,
-                        "用量已低于阈值或阈值已关闭，熔断状态重置",
+                        "阈值已关闭，熔断状态重置",
                         now_ms(),
                     )
                     .await;
             }
+            continue;
+        }
+        // 同账期内不因单次采样低于阈值自动解除已触发的熔断（防止上游异常低值触发误解锁与保活误开机）；
+        // 用户手动调高阈值时由 save_quota_rule 解锁，跨月重置已由 persist_usage 按 period 切换完成。
+        if reading.used_bytes < rule.threshold_bytes {
             continue;
         }
 

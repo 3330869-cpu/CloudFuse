@@ -84,18 +84,34 @@ pub async fn collect_account(
     let started = now_ms();
     let period = client.billing_period(started);
 
-    // 余额刷新预判：30 分钟内已采过就复用；手动刷新（force_refresh）跳过前置读库直接重查
-    let (cached_balance, need_balance) = if !caps.balance_query {
-        (None, false)
-    } else if force_refresh {
-        (None, true)
-    } else {
-        let cached = db.get_balance(ctx.id).await.ok().flatten();
-        let fresh = cached.as_ref().is_some_and(|(_, sampled_at)| {
-            started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
-        });
-        (cached, !fresh)
-    };
+    // 余额刷新预判（30 分钟内复用）+ 账号级空明细放行预判（并发 1 次 RTT）：
+    // 仅当当前账期尚未记录过正流量且未触发本账期熔断时，允许连续 3 次显式空数组按 0 放行；
+    // 读库失败默认 fail-closed，绝不冒险写 0。
+    let ((cached_balance, need_balance), allow_empty_zero) = crate::runtime::join2(
+        async {
+            if !caps.balance_query {
+                (None, false)
+            } else if force_refresh {
+                (None, true)
+            } else {
+                let cached = db.get_balance(ctx.id).await.ok().flatten();
+                let fresh = cached.as_ref().is_some_and(|(_, sampled_at)| {
+                    started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
+                });
+                (cached, !fresh)
+            }
+        },
+        async {
+            if caps.quota_scope != QuotaScope::Account {
+                return false;
+            }
+            match db.list_usage(ctx.id).await {
+                Ok(rows) => allow_empty_zero_usage(&rows, &period.key),
+                Err(_) => false,
+            }
+        },
+    )
+    .await;
 
     // -------------------------------------------------------------------
     // 1. 实例发现（账号级配额时并发拉取实例、用量与余额，把 3 次串行 RTT 压成 1 次）
@@ -107,7 +123,13 @@ pub async fn collect_account(
             let (disc, (usage, balance)) = crate::runtime::join2(
                 client.discover(),
                 crate::runtime::join2(
-                    client.read_usage(&period, &empty_instances, None, &empty_full),
+                    client.read_usage(
+                        &period,
+                        &empty_instances,
+                        None,
+                        &empty_full,
+                        allow_empty_zero,
+                    ),
                     async {
                         if need_balance {
                             Some(client.read_balance().await)
@@ -186,6 +208,7 @@ pub async fn collect_account(
                     &instances,
                     discovery_error.as_ref(),
                     &needs_hourly,
+                    false,
                 )
                 .await
         }
@@ -576,6 +599,22 @@ fn subject_label(
 }
 
 /// 数据库行 → 描述符（只在实例查询失败时兜底使用）。
+/// 账号级配额是否允许将「连续显式空明细」视为 0 字节。
+///
+/// 仅当当前账期尚未记录过正流量且未触发本账期熔断（例如刚跨月等待首小时出账，
+/// 或新接入尚未产生流量的空闲账号）时返回 `true`；同一账期一旦有过正流量或已触发
+/// 本期熔断，立即回到严格拒绝模式以防上游抖动误清零。
+fn allow_empty_zero_usage(
+    rows: &[crate::models::UsageCurrentRow],
+    current_period: &str,
+) -> bool {
+    !rows.iter().any(|row| {
+        row.scope == QuotaScope::Account.as_str()
+            && row.period == current_period
+            && (row.used_bytes > 0 || row.threshold_fired_this_period())
+    })
+}
+
 fn instance_row_to_descriptor(row: crate::models::InstanceRow) -> InstanceDescriptor {
     let status = row.status_enum();
     let spot = row.is_spot();
@@ -795,5 +834,47 @@ mod tests {
             build_hourly_history_points(None, 1_000, period_start, now),
             vec![HistoryPoint { bucket: "hour", recorded_at: h10, used_bytes: 1_000 }]
         );
+    }
+
+    #[test]
+    fn allow_empty_zero_usage_guards_same_period_and_allows_rollover() {
+        let row = |period: &str, used_bytes: i64, fired: Option<&str>| crate::models::UsageCurrentRow {
+            account_id: 1,
+            scope: "account".into(),
+            subject: "overseas".into(),
+            period: period.into(),
+            used_bytes,
+            in_bytes: 0,
+            out_bytes: used_bytes,
+            quota_bytes: Some(200_000_000_000),
+            sampled_at: Some(1),
+            sample_status: "ok".into(),
+            sample_error: None,
+            threshold_fired_period: fired.map(str::to_string),
+            stop_state: crate::models::StopState::Idle,
+        };
+
+        // 新接入账号无历史行：允许空数组按 0 放行
+        assert!(allow_empty_zero_usage(&[], "2027-01"));
+        // 刚跨月：旧账期有过正流量且已熔断，进入新账期允许按 0 切入新月
+        assert!(allow_empty_zero_usage(
+            &[row("2026-12", 180_000_000_000, Some("2026-12"))],
+            "2027-01"
+        ));
+        // 新账期已切入但仍为 0 且未熔断：继续放行等待首小时出账
+        assert!(allow_empty_zero_usage(
+            &[row("2027-01", 0, None)],
+            "2027-01"
+        ));
+        // 同账期已有正流量：严格拒绝空数组
+        assert!(!allow_empty_zero_usage(
+            &[row("2027-01", 1024, None)],
+            "2027-01"
+        ));
+        // 同账期已触发熔断：即便用量为 0 也严格拒绝空数组
+        assert!(!allow_empty_zero_usage(
+            &[row("2027-01", 0, Some("2027-01"))],
+            "2027-01"
+        ));
     }
 }

@@ -632,6 +632,25 @@ pub async fn run_account_cron(
     }
     report.notes.extend(outcome.warnings.clone());
     if report.retry_collection {
+        // 流量采集临时失败仍需队列重试，但不阻断已到点的定时关机：
+        // 定时关机不依赖流量读数，继续放行可避免 CDT 抖动把 10 分钟窗口拖过期；
+        // 若确实执行了关机，顺带收敛 DNS 摘除，定时开机仍延后到采集恢复后再判断。
+        if caps.scheduled_power {
+            let instances = db.list_instances(account.id).await.unwrap_or_default();
+            let stopped = run_scheduled_powers(
+                db,
+                &runtime,
+                account,
+                &instances,
+                tz,
+                true,
+                &mut report,
+            )
+            .await;
+            if stopped > 0 {
+                let _ = reconcile_account_dns(db, crypto, account, &runtime, &mut report).await;
+            }
+        }
         return report;
     }
 
@@ -642,50 +661,16 @@ pub async fn run_account_cron(
     // 定时开关机：能力不支持时直接跳过，不产生任何调用；开机受熔断闸门约束
     let instances = db.list_instances(account.id).await.unwrap_or_default();
     if caps.scheduled_power {
-        for instance in &instances {
-            let Some(action) = due_schedule(instance, now_ms(), tz) else {
-                continue;
-            };
-            if matches!(action, PowerAction::Start)
-                && is_threshold_stop_blocked(
-                    db,
-                    runtime.provider,
-                    account.id,
-                    &instance.instance_key,
-                    &instance.region,
-                )
-                .await
-            {
-                let _ = db
-                    .mark_schedule_done(account.id, &instance.instance_key, now_ms(), false)
-                    .await;
-                let _ = db
-                    .add_event(
-                        Some(account.id),
-                        QuotaScope::Instance.as_str(),
-                        &instance.instance_key,
-                        "schedule_start_blocked",
-                        crate::models::local_date(now_ms(), tz).as_str(),
-                        "本月已触发流量熔断停机，定时开机被拦截",
-                        now_ms(),
-                    )
-                    .await;
-                report
-                    .notes
-                    .push(format!("{}：已熔断，跳过定时开机", instance.instance_key));
-                continue;
-            }
-            match run_scheduled_power(db, &runtime, account, instance, action, tz).await {
-                Ok(message) => {
-                    report.actions_taken += 1;
-                    report.notes.push(format!("{}：{message}", instance.instance_key));
-                }
-                Err(err) => {
-                    report.retry_needed = true;
-                    report.notes.push(format!("{}：{err}", instance.instance_key));
-                }
-            }
-        }
+        let _ = run_scheduled_powers(
+            db,
+            &runtime,
+            account,
+            &instances,
+            tz,
+            !outcome.success,
+            &mut report,
+        )
+        .await;
     } else {
         report.skipped_unsupported += instances
             .iter()
@@ -706,6 +691,71 @@ pub async fn run_account_cron(
     let _ = reconcile_account_dns(db, crypto, account, &runtime, &mut report).await;
 
     report
+}
+
+/// 执行账号下所有到期的定时开关机，返回实际成功下发启停指令的台数。
+///
+/// 当 `stop_only == true`（本轮流量采集未成功）时仅执行定时关机，
+/// 跳过定时开机以免在用量未知时误绕过流量熔断。
+async fn run_scheduled_powers(
+    db: &Db,
+    runtime: &AccountRuntime,
+    account: &AccountRow,
+    instances: &[InstanceRow],
+    tz: &str,
+    stop_only: bool,
+    report: &mut CronReport,
+) -> usize {
+    let mut executed = 0usize;
+    for instance in instances {
+        let Some(action) = due_schedule(instance, now_ms(), tz) else {
+            continue;
+        };
+        if stop_only && !matches!(action, PowerAction::Stop) {
+            continue;
+        }
+        if matches!(action, PowerAction::Start)
+            && is_threshold_stop_blocked(
+                db,
+                runtime.provider,
+                account.id,
+                &instance.instance_key,
+                &instance.region,
+            )
+            .await
+        {
+            let _ = db
+                .mark_schedule_done(account.id, &instance.instance_key, now_ms(), false)
+                .await;
+            let _ = db
+                .add_event(
+                    Some(account.id),
+                    QuotaScope::Instance.as_str(),
+                    &instance.instance_key,
+                    "schedule_start_blocked",
+                    crate::models::local_date(now_ms(), tz).as_str(),
+                    "本月已触发流量熔断停机，定时开机被拦截",
+                    now_ms(),
+                )
+                .await;
+            report
+                .notes
+                .push(format!("{}：已熔断，跳过定时开机", instance.instance_key));
+            continue;
+        }
+        match run_scheduled_power(db, runtime, account, instance, action, tz).await {
+            Ok(message) => {
+                executed += 1;
+                report.actions_taken += 1;
+                report.notes.push(format!("{}：{message}", instance.instance_key));
+            }
+            Err(err) => {
+                report.retry_needed = true;
+                report.notes.push(format!("{}：{err}", instance.instance_key));
+            }
+        }
+    }
+    executed
 }
 
 /// 抢占式保活：把被回收的 spot 实例重新拉起。

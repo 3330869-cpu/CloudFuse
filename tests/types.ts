@@ -24,6 +24,10 @@ export interface FixtureState {
   cdtDomesticGb: number
   cdtOverseasGb: number
   cdtFailed: boolean
+  /** 覆盖阿里云 ListCdtInternetTraffic 返回的 TrafficDetails 数组（null = 使用默认国内/海外 GB）。 */
+  cdtCustomDetails: unknown[] | null
+  /** 阿里云 ListCdtInternetTraffic 被调用的次数。 */
+  cdtCalls: number
   balance: number
   /** AWS 指标夹具。 */
   lightsailInstances: LightsailInstance[]
